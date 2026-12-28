@@ -2,13 +2,15 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -16,18 +18,19 @@ import (
 )
 
 type Daemon struct {
-	db   *sql.DB
 	moby *client.Client
 
-	apps []*App
+	mu     sync.RWMutex
+	apps   []*App
+	states map[string]AppState
 }
 
-func NewDaemon(db *sql.DB, moby *client.Client) *Daemon {
+func NewDaemon(moby *client.Client) *Daemon {
 	return &Daemon{
-		db:   db,
 		moby: moby,
 
-		apps: []*App{},
+		apps:   []*App{},
+		states: map[string]AppState{},
 	}
 }
 
@@ -84,22 +87,11 @@ func (d *Daemon) reconcile(ctx context.Context, app *App) error {
 	switch {
 	case err != nil && err.Error() == "Error response from daemon: No such container: "+app.Name:
 		slog.Info("reconciling", "app", app.Name, "action", "not found, build")
-		app.hostaddr = ""
-		app.launching = true
-		defer func() { app.launching = false }()
-		if err := d.build(ctx, app); err != nil {
-			return err
-		}
-		return d.deploy(ctx, app)
+		return d.launch(ctx, app)
 	case err != nil:
 		slog.Info("reconciling", "app", app.Name, "action", "inspect failed", "err", err)
-		app.hostaddr = ""
 		return fmt.Errorf("inspect: %w", err)
 	case res.Container.State.Running:
-		if hostaddr := res.Container.NetworkSettings.Networks["miniinfra"].IPAddress.String(); hostaddr != app.hostaddr {
-			app.hostaddr = hostaddr
-			slog.Info("reconciling", "app", app.Name, "action", "hostaddr changed", "hostaddr", hostaddr)
-		}
 		return nil
 	}
 	slog.Info("reconciling", "app", app.Name, "action", "start")
@@ -107,12 +99,61 @@ func (d *Daemon) reconcile(ctx context.Context, app *App) error {
 	return err
 }
 
+func (d *Daemon) launch(ctx context.Context, a *App) error {
+	d.setState(a.Name, AppState{Launching: true})
+	if err := d.build(ctx, a); err != nil {
+		return err
+	}
+	if err := d.deploy(ctx, a); err != nil {
+		return err
+	}
+
+	res, err := d.moby.ContainerInspect(ctx, a.Name, client.ContainerInspectOptions{})
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(res.Container.NetworkSettings.Networks["miniinfra"].IPAddress.String(),
+		strconv.Itoa(a.Port))
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			d.setState(a.Name, AppState{Addr: addr})
+			return c.Close()
+		}
+		select {
+		case <-ctx.Done():
+			slog.Info("app startup timed out", "app", a.Name)
+			d.setState(a.Name, AppState{})
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type AppState struct {
+	Addr      string
+	Launching bool
+}
+
+func (d *Daemon) state(app string) AppState {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.states[app]
+}
+
+func (d *Daemon) setState(app string, state AppState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.states[app] = state
+}
+
 type App struct {
 	Name, Dir             string
+	Port                  int
 	BaseImage, Build, Run string
-
-	hostaddr  string
-	launching bool
+	MaxMB, MaxCPU         int
 }
 
 func (a *App) Tag() string { return "miniinfra/" + a.Name + ":dev" }
@@ -142,8 +183,12 @@ func (d *Daemon) deploy(ctx context.Context, a *App) error {
 		Name:  a.Name,
 		Image: a.Tag(),
 		HostConfig: &container.HostConfig{
-			NetworkMode:   "miniinfra",
-			RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+			NetworkMode: "miniinfra",
+
+			Memory:     int64(a.MaxMB) * 1024 * 1024,
+			MemorySwap: int64(a.MaxMB) * 1024 * 1024,
+			CPUQuota:   int64(a.MaxCPU) * 1000,
+			CPUPeriod:  100000,
 		},
 	})
 	if err != nil {

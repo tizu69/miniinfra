@@ -2,26 +2,15 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"log/slog"
 	"net/http"
 	"os/signal"
 	"syscall"
 
 	"github.com/moby/moby/client"
-	_ "modernc.org/sqlite"
 )
 
 func main() {
-	db, err := sql.Open("sqlite", "miniinfra.db")
-	if err != nil {
-		panic(err)
-	}
-	defer db.Close()
-	if err := db.Ping(); err != nil {
-		panic(err)
-	}
-
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -31,13 +20,14 @@ func main() {
 	}
 	defer moby.Close()
 
-	daemon := NewDaemon(db, moby)
+	daemon := NewDaemon(moby)
 	if err := daemon.EnsureNetwork(ctx); err != nil {
 		panic(err)
 	}
 
 	daemon.apps = append(daemon.apps, &App{
 		Name: "testing", Dir: "./testing",
+		Port:      80,
 		BaseImage: "golang:1", Build: "go build -o /bin/app .", Run: "/bin/app",
 	})
 

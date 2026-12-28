@@ -62,9 +62,13 @@ const proxyError = `
 </html>
 `
 
-func serveProxyError(w http.ResponseWriter, r *http.Request, status int, title, format string, args ...any) {
+func serveProxyError(w http.ResponseWriter, r *http.Request, status int, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	w.Header().Set("Cache-Control", "no-cache")
+	title := http.StatusText(status)
+	if title == "OK" {
+		title = "miniinfra is up & running!"
+	}
 	for accept := range strings.SplitSeq(r.Header.Get("Accept")+",text/plain", ",") {
 		switch strings.TrimSpace(accept) {
 		case "application/json":
@@ -88,7 +92,7 @@ func serveProxyError(w http.ResponseWriter, r *http.Request, status int, title, 
 
 func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
-		serveProxyError(w, r, http.StatusOK, "miniinfra is working",
+		serveProxyError(w, r, http.StatusOK,
 			"Specify a service name to access it.")
 		return
 	}
@@ -96,24 +100,28 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.SplitN(r.URL.Path, "/", 3)[1]
 	i := slices.IndexFunc(d.apps, func(a *App) bool { return name == a.Name })
 	if i != -1 {
-		if d.apps[i].launching {
-			serveProxyError(w, r, http.StatusServiceUnavailable, "Service unavailable",
-				"%q is currently starting up. Please try again in a moment.", d.apps[i].Name)
+		app := d.apps[i]
+		state := d.state(app.Name)
+		if state.Launching {
+			serveProxyError(w, r, http.StatusServiceUnavailable,
+				"%q is currently starting up. Please try again in a moment.", app.Name)
 			return
 		}
-		if d.apps[i].hostaddr == "" {
-			serveProxyError(w, r, http.StatusServiceUnavailable, "Service unavailable",
-				"%q is currently not running. It may have crashed repeatedly or has been stopped, and is not being automatically restarted. Please try again later.", d.apps[i].Name)
+		if state.Addr == "" {
+			serveProxyError(w, r, http.StatusServiceUnavailable,
+				"%q is currently not running. It may have crashed repeatedly or has been stopped, and is not being automatically restarted. Please try again later.", app.Name)
 			return
 		}
-		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/"+d.apps[i].Name)
-		r.URL.Host = d.apps[i].hostaddr
-		httputil.NewSingleHostReverseProxy(&url.URL{
-			Scheme: "http", Host: d.apps[i].hostaddr,
-		}).ServeHTTP(w, r)
+		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/"+app.Name)
+		r.URL.Host = state.Addr
+		rp := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: state.Addr})
+		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			serveProxyError(w, r, http.StatusBadGateway, "%q is currently not responding.", app.Name)
+		}
+		rp.ServeHTTP(w, r)
 		return
 	}
 
-	serveProxyError(w, r, http.StatusNotFound, "Service not found!",
+	serveProxyError(w, r, http.StatusNotFound,
 		"The application or service you requested does not exist.")
 }
