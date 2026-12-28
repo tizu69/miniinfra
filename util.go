@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -35,4 +37,10 @@ loop:
 		format = regexp.MustCompile("(?m)^"+margin).ReplaceAllString(format, "")
 	}
 	return fmt.Sprintf(format, args...)
+}
+
+func nanoid() string {
+	randomBytes := make([]byte, 8)
+	rand.Read(randomBytes)
+	return hex.EncodeToString(randomBytes)
 }

@@ -21,6 +21,25 @@ func main() {
 		panic("crash")
 	}()
 
+	mux.HandleFunc("/eat/ram", func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 0)
+		for {
+			b = append(b, make([]byte, 1024*1024*1024)...)
+		}
+	})
+	mux.HandleFunc("/eat/cpu", func(w http.ResponseWriter, r *http.Request) {
+		fn := func() {
+			for {
+				for i := range 1000000000 {
+					_ = i * i
+				}
+			}
+		}
+		for range 1000 {
+			go fn()
+		}
+	})
+
 	println("hai :)")
 	println(http.ListenAndServe(":80", mux).Error())
 }
