@@ -110,7 +110,8 @@ func (d *Daemon) start(ctx context.Context, a *App) (string, error) {
 	}
 	addr := net.JoinHostPort(ep.IPAddress.String(), strconv.Itoa(a.Port))
 
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, startTimeout,
+		fmt.Errorf("startup timed out after %s", startTimeout))
 	defer cancel()
 	for {
 		err := ping(ctx, addr)

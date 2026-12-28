@@ -107,9 +107,9 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := strings.SplitN(r.URL.Path, "/", 3)[1]
-	i := slices.IndexFunc(d.apps, func(a *App) bool { return name == a.Name })
+	i := slices.IndexFunc(d.cfg.Apps, func(a *App) bool { return name == a.Name })
 	if i != -1 {
-		app := d.apps[i]
+		app := d.cfg.Apps[i]
 		state := d.state(app.Name)
 		if state.Launching {
 			slog.Info("serving", "app", app.Name, "state", "launching")

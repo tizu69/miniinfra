@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/moby/moby/client"
@@ -20,17 +21,20 @@ func main() {
 	}
 	defer moby.Close()
 
-	daemon := NewDaemon(moby)
-	if err := daemon.EnsureNetwork(ctx); err != nil {
+	cwd, err := filepath.Abs(".")
+	if err != nil {
 		panic(err)
 	}
 
-	daemon.apps = append(daemon.apps, &App{
-		Name: "testing", Dir: "./testing",
-		Port:      80,
-		BaseImage: "golang:1", Build: "go build -o /bin/app .", Run: "/bin/app",
-		MaxMB: 1024, MaxBuildMB: 512, MaxCores: 1.25,
-	})
+	cfg, err := LoadConfig(filepath.Join(cwd, "miniinfra.toml"))
+	if err != nil {
+		panic(err)
+	}
+
+	daemon := NewDaemon(moby, cfg)
+	if err := daemon.EnsureNetwork(ctx); err != nil {
+		panic(err)
+	}
 
 	go func() {
 		server := &http.Server{Addr: ":8080", Handler: daemon}

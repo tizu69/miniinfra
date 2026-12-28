@@ -25,15 +25,14 @@ type Daemon struct {
 	moby *client.Client
 
 	mu     sync.RWMutex
-	apps   []*App
+	cfg    *Config
 	states map[string]AppState
 }
 
-func NewDaemon(moby *client.Client) *Daemon {
+func NewDaemon(moby *client.Client, cfg *Config) *Daemon {
 	return &Daemon{
-		moby: moby,
-
-		apps:   []*App{},
+		moby:   moby,
+		cfg:    cfg,
 		states: map[string]AppState{},
 	}
 }
@@ -48,17 +47,18 @@ func (d *Daemon) EnsureNetwork(ctx context.Context) error {
 
 func (d *Daemon) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
-	for _, app := range d.apps {
+	for _, app := range d.cfg.Apps {
 		wg.Go(func() { d.supervise(ctx, app) })
 	}
 	<-ctx.Done()
 	wg.Wait()
 
 	slog.Info("shutting down containers, please wait up to 30 seconds")
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stopCtx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second,
+		errors.New("timed out waiting for containers to stop"))
 	defer cancel()
-	errs := make([]error, len(d.apps))
-	for i, app := range d.apps {
+	errs := make([]error, len(d.cfg.Apps))
+	for i, app := range d.cfg.Apps {
 		wg.Go(func() {
 			if err := d.stop(stopCtx, app); !cerrdefs.IsNotFound(err) {
 				errs[i] = err
@@ -94,26 +94,6 @@ func (d *Daemon) setState(app string, state AppState) {
 	d.states[app] = state
 }
 
-type App struct {
-	Name, Dir             string
-	Port                  int
-	BaseImage, Build, Run string
-
-	MaxMB, MaxBuildMB int
-	MaxCores          float64
-}
-
-func (a *App) Tag() string { return "miniinfra/" + a.Name + ":dev" }
-func (a *App) Dockerfile() string {
-	return dedent(`
-		FROM %s
-		WORKDIR /app
-		COPY . .
-		RUN %s
-		CMD %s
-	`, a.BaseImage, a.Build, a.Run)
-}
-
 func collectIgnorePatterns(dir string, ignorefiles ...string) ([]string, error) {
 	var excludes []string
 	for _, path := range ignorefiles {
@@ -134,6 +114,10 @@ func collectIgnorePatterns(dir string, ignorefiles ...string) ([]string, error) 
 }
 
 func (d *Daemon) build(ctx context.Context, a *App) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Duration(a.Build.MaxSecs)*time.Second,
+		fmt.Errorf("build timeout expired after %d seconds", a.Build.MaxSecs))
+	defer cancel()
+
 	excludes, err := collectIgnorePatterns(a.Dir, ".dockerignore", ".miniinfraignore", ".infraignore")
 	if err != nil {
 		return fmt.Errorf("collect ignore patterns: %w", err)
@@ -158,9 +142,9 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 		Version:     build.BuilderV1,
 		Remove:      true,
 		ForceRemove: true,
-		Memory:      int64(a.MaxBuildMB) * 1024 * 1024,
-		MemorySwap:  int64(a.MaxBuildMB) * 1024 * 1024,
-		CPUQuota:    int64(a.MaxCores * 100000),
+		Memory:      int64(a.Build.MaxMB) * 1024 * 1024,
+		MemorySwap:  int64(a.Build.MaxMB) * 1024 * 1024,
+		CPUQuota:    int64(a.Run.MaxCores * 100000),
 		CPUPeriod:   100000,
 	})
 	if err != nil {
@@ -197,9 +181,9 @@ func (d *Daemon) deploy(ctx context.Context, a *App) error {
 		HostConfig: &container.HostConfig{
 			NetworkMode: "miniinfra",
 
-			Memory:     int64(a.MaxMB) * 1024 * 1024,
-			MemorySwap: int64(a.MaxMB) * 1024 * 1024,
-			CPUQuota:   int64(a.MaxCores * 100000),
+			Memory:     int64(a.Run.MaxMB) * 1024 * 1024,
+			MemorySwap: int64(a.Run.MaxMB) * 1024 * 1024,
+			CPUQuota:   int64(a.Run.MaxCores * 100000),
 			CPUPeriod:  100000,
 		},
 	})

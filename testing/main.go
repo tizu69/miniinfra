@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"os"
 )
 
 func main() {
@@ -20,6 +21,10 @@ func main() {
 		<-crash
 		panic("crash")
 	}()
+
+	mux.HandleFunc("/env", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s", os.Environ())
+	})
 
 	mux.HandleFunc("/eat/ram", func(w http.ResponseWriter, r *http.Request) {
 		b := make([]byte, 0)
