@@ -118,14 +118,14 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 		fmt.Errorf("build timeout expired after %d seconds", a.Build.MaxSecs))
 	defer cancel()
 
-	excludes, err := collectIgnorePatterns(a.Dir, ".dockerignore", ".miniinfraignore", ".infraignore")
+	excludes, err := collectIgnorePatterns(a.Git.Dir, ".dockerignore", ".miniinfraignore", ".infraignore")
 	if err != nil {
 		return fmt.Errorf("collect ignore patterns: %w", err)
 	}
 
-	src, err := archive.TarWithOptions(a.Dir, &archive.TarOptions{ExcludePatterns: excludes})
+	src, err := archive.TarWithOptions(a.Git.Dir, &archive.TarOptions{ExcludePatterns: excludes})
 	if err != nil {
-		return fmt.Errorf("archive %s: %w", a.Dir, err)
+		return fmt.Errorf("archive %s: %w", a.Git.Dir, err)
 	}
 
 	const dockerfile = ".miniinfra.Dockerfile"

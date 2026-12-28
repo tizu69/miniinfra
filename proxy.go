@@ -95,14 +95,27 @@ func serveProxyError(w http.ResponseWriter, r *http.Request, reqid string, statu
 	}
 }
 
+// ServeHTTP proxies requests to the appropriate application.
+//
+// This method is safe to use even during daemon shutdown as long as the given
+// request context gets canceled alongside [Daemon.Run]'s context.
 func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqid := nanoid()
 	slog := slog.With("reqid", reqid, "method", r.Method, "path", r.URL.Path)
 
+	if r.Context().Err() != nil {
+		// if instantly canceled, assume daemon is shutting down
+		// -> we brand it as the app shutting down as i dont think anyone knows
+		//    what a daemon is, and its not like the app is available anyway
+		serveProxyError(w, r, reqid, http.StatusServiceUnavailable,
+			"The application is currently restarting. Please try again in a moment.")
+		return
+	}
+
 	if r.URL.Path == "/" {
 		slog.Info("serving", "state", "root")
 		serveProxyError(w, r, reqid, http.StatusOK,
-			"Specify a service name to access it.")
+			"Specify the name of an application to access it.")
 		return
 	}
 
@@ -137,5 +150,5 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("serving", "state", "not found")
 	serveProxyError(w, r, reqid, http.StatusNotFound,
-		"The application or service you requested does not exist.")
+		"The application you requested does not exist.")
 }

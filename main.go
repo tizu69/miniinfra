@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
 	"path/filepath"
@@ -32,14 +33,19 @@ func main() {
 	}
 
 	daemon := NewDaemon(moby, cfg)
+	daemonDone := make(chan struct{})
 	if err := daemon.EnsureNetwork(ctx); err != nil {
 		panic(err)
 	}
 
 	go func() {
-		server := &http.Server{Addr: ":8080", Handler: daemon}
+		server := &http.Server{
+			Addr: ":8080", Handler: daemon,
+			BaseContext: func(_ net.Listener) context.Context { return ctx },
+		}
 		go func() {
 			<-ctx.Done()
+			<-daemonDone // we wait for it to close
 			server.Close()
 		}()
 		slog.Info("listening", "addr", server.Addr)
@@ -47,7 +53,9 @@ func main() {
 			panic(err)
 		}
 	}()
+
 	if err := daemon.Run(ctx); err != nil {
 		panic(err)
 	}
+	close(daemonDone)
 }
