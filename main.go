@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/moby/moby/client"
 	_ "modernc.org/sqlite"
 )
 
@@ -22,7 +23,23 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	if err := NewDaemon(db).Run(ctx); err != nil {
+	moby, err := client.New(client.FromEnv)
+	if err != nil {
+		panic(err)
+	}
+	defer moby.Close()
+
+	daemon := NewDaemon(db, moby)
+	if err := daemon.EnsureNetwork(ctx); err != nil {
+		panic(err)
+	}
+
+	daemon.apps = append(daemon.apps, &App{
+		Name: "testing", Dir: "./testing",
+		BaseImage: "golang:1", Build: "go build -o /bin/app .", Run: "/bin/app",
+	})
+
+	if err := daemon.Run(ctx); err != nil {
 		panic(err)
 	}
 }
