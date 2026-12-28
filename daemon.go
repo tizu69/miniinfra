@@ -1,19 +1,24 @@
 package main
 
 import (
+	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
-	"os/exec"
-	"strings"
+	"path/filepath"
 	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/go-archive"
+	"github.com/moby/moby/api/types/build"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
+	"github.com/moby/patternmatcher/ignorefile"
 )
 
 type Daemon struct {
@@ -109,14 +114,79 @@ func (a *App) Dockerfile() string {
 	`, a.BaseImage, a.Build, a.Run)
 }
 
-func (d *Daemon) build(ctx context.Context, a *App) error {
-	cmd := exec.CommandContext(ctx, "docker", "build", "-t", a.Tag(), "-f", "-", a.Dir)
-	cmd.Stdin = strings.NewReader(a.Dockerfile())
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("build %s: %v", a.Tag(), err)
+func collectIgnorePatterns(dir string, ignorefiles ...string) ([]string, error) {
+	var excludes []string
+	for _, path := range ignorefiles {
+		f, err := os.Open(filepath.Join(dir, path))
+		switch {
+		case err == nil:
+			patterns, err := ignorefile.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", path, err)
+			}
+			excludes = append(excludes, patterns...)
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, err
+		}
 	}
-	return nil
+	return excludes, nil
+}
+
+func (d *Daemon) build(ctx context.Context, a *App) error {
+	excludes, err := collectIgnorePatterns(a.Dir, ".dockerignore", ".miniinfraignore", ".infraignore")
+	if err != nil {
+		return fmt.Errorf("collect ignore patterns: %w", err)
+	}
+
+	src, err := archive.TarWithOptions(a.Dir, &archive.TarOptions{ExcludePatterns: excludes})
+	if err != nil {
+		return fmt.Errorf("archive %s: %w", a.Dir, err)
+	}
+
+	const dockerfile = ".miniinfra.Dockerfile"
+	body := archive.ReplaceFileTarWrapper(src, map[string]archive.TarModifierFunc{
+		dockerfile: func(string, *tar.Header, io.Reader) (*tar.Header, []byte, error) {
+			return &tar.Header{Typeflag: tar.TypeReg, Mode: 0o600}, []byte(a.Dockerfile()), nil
+		},
+	})
+	defer body.Close()
+
+	res, err := d.moby.ImageBuild(ctx, body, client.ImageBuildOptions{
+		Tags:        []string{a.Tag()},
+		Dockerfile:  dockerfile,
+		Version:     build.BuilderV1,
+		Remove:      true,
+		ForceRemove: true,
+		Memory:      int64(a.MaxMB) * 1024 * 1024,
+		MemorySwap:  int64(a.MaxMB) * 1024 * 1024,
+		CPUQuota:    int64(a.MaxCores * 100000),
+		CPUPeriod:   100000,
+	})
+	if err != nil {
+		return fmt.Errorf("build %s: %w", a.Tag(), err)
+	}
+	defer res.Body.Close()
+
+	// build failures arrive in the stream as json?? who designed this api guh
+	dec := json.NewDecoder(res.Body)
+	for {
+		var msg struct {
+			Stream      string `json:"stream"`
+			ErrorDetail *struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
+		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("build %s: %w", a.Tag(), err)
+		}
+		if msg.ErrorDetail != nil {
+			return fmt.Errorf("build %s: %s", a.Tag(), msg.ErrorDetail.Message)
+		}
+		slog.Info("build", "msg", msg.Stream)
+	}
 }
 
 func (d *Daemon) deploy(ctx context.Context, a *App) error {
