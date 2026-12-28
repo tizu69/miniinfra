@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"log/slog"
+	"net/http"
 	"os/signal"
 	"syscall"
 
@@ -39,6 +41,17 @@ func main() {
 		BaseImage: "golang:1", Build: "go build -o /bin/app .", Run: "/bin/app",
 	})
 
+	go func() {
+		server := &http.Server{Addr: ":8080", Handler: daemon}
+		go func() {
+			<-ctx.Done()
+			server.Close()
+		}()
+		slog.Info("listening", "addr", server.Addr)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			panic(err)
+		}
+	}()
 	if err := daemon.Run(ctx); err != nil {
 		panic(err)
 	}

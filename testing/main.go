@@ -10,5 +10,5 @@ func main() {
 		w.Write([]byte("Hello World"))
 	})
 	println("hai :)")
-	println(http.ListenAndServe(":8090", mux).Error())
+	println(http.ListenAndServe(":80", mux).Error())
 }

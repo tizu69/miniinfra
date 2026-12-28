@@ -3,6 +3,7 @@ module g.tizu.dev/miniinfra
 go 1.27.4
 
 require (
+	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	modernc.org/sqlite v1.64.0
 )
@@ -21,7 +22,6 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect
-	github.com/moby/moby/api v1.57.1 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
