@@ -34,10 +34,8 @@ func main() {
 	})
 	mux.HandleFunc("/eat/cpu", func(w http.ResponseWriter, r *http.Request) {
 		fn := func() {
-			for {
-				for i := range 1000000000 {
-					_ = i * i
-				}
+			for i := 0; ; i++ {
+				_ = i * i
 			}
 		}
 		for range 1000 {
