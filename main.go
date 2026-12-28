@@ -29,7 +29,7 @@ func main() {
 		Name: "testing", Dir: "./testing",
 		Port:      80,
 		BaseImage: "golang:1", Build: "go build -o /bin/app .", Run: "/bin/app",
-		MaxMB: 1024, MaxCores: 1.25,
+		MaxMB: 1024, MaxBuildMB: 512, MaxCores: 1.25,
 	})
 
 	go func() {

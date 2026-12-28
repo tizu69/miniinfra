@@ -99,8 +99,8 @@ type App struct {
 	Port                  int
 	BaseImage, Build, Run string
 
-	MaxMB    int
-	MaxCores float64
+	MaxMB, MaxBuildMB int
+	MaxCores          float64
 }
 
 func (a *App) Tag() string { return "miniinfra/" + a.Name + ":dev" }
@@ -158,8 +158,8 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 		Version:     build.BuilderV1,
 		Remove:      true,
 		ForceRemove: true,
-		Memory:      int64(a.MaxMB) * 1024 * 1024,
-		MemorySwap:  int64(a.MaxMB) * 1024 * 1024,
+		Memory:      int64(a.MaxBuildMB) * 1024 * 1024,
+		MemorySwap:  int64(a.MaxBuildMB) * 1024 * 1024,
 		CPUQuota:    int64(a.MaxCores * 100000),
 		CPUPeriod:   100000,
 	})
