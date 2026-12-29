@@ -125,9 +125,9 @@ func (d *Daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		app := d.cfg.Apps[i]
 		state := d.state(app.Name)
 		if state.Launching {
-			slog.Info("serving", "app", app.Name, "state", "launching")
+			slog.Info("serving", "app", app.Name, "state", "launching", "commit", state.Commit)
 			serveProxyError(w, r, reqid, http.StatusServiceUnavailable,
-				"%q is currently starting up. Please try again in a moment.", app.Name)
+				"%q is currently restarting as part of an update. Please try again in a moment.", app.Name)
 			return
 		}
 		if state.Addr == "" {

@@ -84,16 +84,11 @@ func (c *Config) Validate() error {
 		switch a.UpdateStop {
 		case "":
 			a.UpdateStop = AppUpdateStopBeforeStarting
-		case AppUpdateStopBeforeBuilding, AppUpdateStopBeforeStarting:
-		case AppUpdateStopZeroDownTime:
-			if len(a.Persist) > 0 {
-				errs = append(errs, fmt.Errorf("%s: zero-downtime can't be used with persist", a.Name))
-			}
+		case AppUpdateStopBeforeBuilding, AppUpdateStopBeforeStarting, AppUpdateStopZeroDownTime:
 		default:
 			errs = append(errs, fmt.Errorf("%s: invalid update-stop %q (must be one of %q, %q, %q)", a.Name, a.UpdateStop,
 				AppUpdateStopBeforeBuilding, AppUpdateStopBeforeStarting, AppUpdateStopZeroDownTime))
 		}
-		return nil
 	}
 	return errors.Join(errs...)
 }
@@ -141,7 +136,17 @@ const (
 	AppUpdateStopZeroDownTime AppUpdateStop = "zero-downtime"
 )
 
-func (a *App) Tag() string { return "miniinfra/" + a.Name + ":dev" }
+func (a *App) DockerName(old string) string {
+	base := "miniinfra-" + a.Name
+	if a.UpdateStop != AppUpdateStopZeroDownTime {
+		return base
+	}
+	if old == base+"-a" {
+		return base + "-b"
+	}
+	return base + "-a"
+}
+func (a *App) Tag(commit string) string { return "miniinfra/" + a.Name + ":" + commit }
 func (a *App) Dockerfile() string {
 	var env strings.Builder
 	for k, v := range a.Env {

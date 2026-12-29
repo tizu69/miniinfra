@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
+	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,7 +18,6 @@ import (
 	"github.com/moby/moby/api/types/build"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
-	"github.com/moby/patternmatcher/ignorefile"
 )
 
 type Daemon struct {
@@ -48,7 +47,9 @@ func (d *Daemon) EnsureNetwork(ctx context.Context) error {
 func (d *Daemon) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, app := range d.cfg.Apps {
-		wg.Go(func() { d.supervise(ctx, app) })
+		ready := make(chan string, 1)
+		wg.Go(func() { d.poll(ctx, app, ready) })
+		wg.Go(func() { d.supervise(ctx, app, ready) })
 	}
 	<-ctx.Done()
 	wg.Wait()
@@ -59,27 +60,50 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer cancel()
 	errs := make([]error, len(d.cfg.Apps))
 	for i, app := range d.cfg.Apps {
-		wg.Go(func() {
-			if err := d.stop(stopCtx, app); !cerrdefs.IsNotFound(err) {
-				errs[i] = err
-			}
-		})
+		wg.Go(func() { errs[i] = d.stop(stopCtx, app) })
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
+// containers lists every container name the app may own.
+func (a *App) containers() []string {
+	base := a.DockerName("")
+	if a.UpdateStop == AppUpdateStopZeroDownTime {
+		return []string{base, a.DockerName(base)}
+	}
+	return []string{base}
+}
+
 func (d *Daemon) stop(ctx context.Context, app *App) error {
-	if _, err := d.moby.ContainerStop(ctx, app.Name, client.ContainerStopOptions{}); err != nil {
+	var errs []error
+	for _, name := range app.containers() {
+		if err := d.stopContainer(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Daemon) stopContainer(ctx context.Context, name string) error {
+	if name == "" {
+		return nil
+	}
+	if _, err := d.moby.ContainerStop(ctx, name, client.ContainerStopOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
 		return err
 	}
-	_, err := d.moby.ContainerRemove(ctx, app.Name, client.ContainerRemoveOptions{})
+	_, err := d.moby.ContainerRemove(ctx, name, client.ContainerRemoveOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
 	return err
 }
 
 type AppState struct {
 	Addr      string
 	Launching bool
+	Commit    string // commit being deployed, or the one currently running
+	container string // name of the container currently owned by the app
 }
 
 func (d *Daemon) state(app string) AppState {
@@ -94,38 +118,24 @@ func (d *Daemon) setState(app string, state AppState) {
 	d.states[app] = state
 }
 
-func collectIgnorePatterns(dir string, ignorefiles ...string) ([]string, error) {
-	var excludes []string
-	for _, path := range ignorefiles {
-		f, err := os.Open(filepath.Join(dir, path))
-		switch {
-		case err == nil:
-			patterns, err := ignorefile.ReadAll(f)
-			f.Close()
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", path, err)
-			}
-			excludes = append(excludes, patterns...)
-		case !errors.Is(err, os.ErrNotExist):
-			return nil, err
-		}
-	}
-	return excludes, nil
+func (d *Daemon) setLaunching(app, commit string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.states[app]
+	s.Addr = ""
+	s.Launching = true
+	s.Commit = commit
+	d.states[app] = s
 }
 
-func (d *Daemon) build(ctx context.Context, a *App) error {
+func (d *Daemon) build(ctx context.Context, a *App, commit string) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Duration(a.Build.MaxSecs)*time.Second,
 		fmt.Errorf("build timeout expired after %d seconds", a.Build.MaxSecs))
 	defer cancel()
 
-	excludes, err := collectIgnorePatterns(a.Git.Dir, ".dockerignore", ".miniinfraignore", ".infraignore")
+	src, err := gitContext(ctx, a, commit)
 	if err != nil {
-		return fmt.Errorf("collect ignore patterns: %w", err)
-	}
-
-	src, err := archive.TarWithOptions(a.Git.Dir, &archive.TarOptions{ExcludePatterns: excludes})
-	if err != nil {
-		return fmt.Errorf("archive %s: %w", a.Git.Dir, err)
+		return fmt.Errorf("git context %s: %w", commit, err)
 	}
 
 	const dockerfile = ".miniinfra.Dockerfile"
@@ -137,7 +147,7 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 	defer body.Close()
 
 	res, err := d.moby.ImageBuild(ctx, body, client.ImageBuildOptions{
-		Tags:        []string{a.Tag()},
+		Tags:        []string{a.Tag(commit)},
 		Dockerfile:  dockerfile,
 		Version:     build.BuilderV1,
 		Remove:      true,
@@ -148,7 +158,7 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 		CPUPeriod:   100000,
 	})
 	if err != nil {
-		return fmt.Errorf("build %s: %w", a.Tag(), err)
+		return fmt.Errorf("build %s: %w", a.Tag(commit), err)
 	}
 	defer res.Body.Close()
 
@@ -164,20 +174,57 @@ func (d *Daemon) build(ctx context.Context, a *App) error {
 		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
 			return nil
 		} else if err != nil {
-			return fmt.Errorf("build %s: %w", a.Tag(), err)
+			return fmt.Errorf("build %s: %w", a.Tag(commit), err)
 		}
 		if msg.ErrorDetail != nil {
-			return fmt.Errorf("build %s: %s", a.Tag(), msg.ErrorDetail.Message)
+			return fmt.Errorf("build %s: %s", a.Tag(commit), msg.ErrorDetail.Message)
 		}
 		slog.Info("build", "msg", msg.Stream)
 	}
 }
 
-func (d *Daemon) deploy(ctx context.Context, a *App) error {
-	_, _ = d.moby.ContainerRemove(ctx, a.Name, client.ContainerRemoveOptions{Force: true})
+func (d *Daemon) start(ctx context.Context, a *App, commit string) (string, string, error) {
+	old := d.state(a.Name).container
+
+	// zerodowntime may still have downtime if the container is stopped alr
+	if a.UpdateStop == AppUpdateStopZeroDownTime && old == "" {
+		d.setLaunching(a.Name, commit)
+	}
+
+	if a.UpdateStop == AppUpdateStopBeforeBuilding {
+		d.setLaunching(a.Name, commit)
+		if err := d.stopContainer(ctx, old); err != nil {
+			return "", "", err
+		}
+	}
+
+	if err := d.ensureImage(ctx, a, commit); err != nil {
+		return "", "", err
+	}
+
+	name := a.DockerName(old)
+	if a.UpdateStop != AppUpdateStopZeroDownTime {
+		d.setLaunching(a.Name, commit)
+	}
+	if err := d.stopContainer(ctx, name); err != nil {
+		return "", "", err
+	}
+
+	addr, err := d.deploy(ctx, a, commit, name)
+	if err != nil {
+		_ = d.stopContainer(ctx, name)
+		if a.UpdateStop != AppUpdateStopZeroDownTime {
+			d.setState(a.Name, AppState{})
+		}
+		return "", "", err
+	}
+	return addr, name, nil
+}
+
+func (d *Daemon) deploy(ctx context.Context, a *App, commit, name string) (string, error) {
 	res, err := d.moby.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Name:  a.Name,
-		Image: a.Tag(),
+		Name:  name,
+		Image: a.Tag(commit),
 		HostConfig: &container.HostConfig{
 			NetworkMode: "miniinfra",
 
@@ -188,10 +235,31 @@ func (d *Daemon) deploy(ctx context.Context, a *App) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("create %s: %v", a.Name, err)
+		return "", fmt.Errorf("create %s: %w", name, err)
 	}
 	if _, err := d.moby.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
-		return fmt.Errorf("start %s: %v", a.Name, err)
+		return "", fmt.Errorf("start %s: %w", name, err)
 	}
-	return nil
+
+	insp, err := d.moby.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if err != nil {
+		return "", err
+	}
+	ep, ok := insp.Container.NetworkSettings.Networks["miniinfra"]
+	if !ok || !ep.IPAddress.IsValid() {
+		return "", errors.New("container has no address on miniinfra")
+	}
+	addr := net.JoinHostPort(ep.IPAddress.String(), strconv.Itoa(a.Port))
+
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	for {
+		err := ping(ctx, addr)
+		if err == nil {
+			return addr, nil
+		}
+		if sleep(ctx, 500*time.Millisecond) != nil {
+			return "", fmt.Errorf("startup timed out: %w", err)
+		}
+	}
 }

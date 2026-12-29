@@ -2,12 +2,9 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
-	"strconv"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -49,17 +46,51 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (d *Daemon) supervise(ctx context.Context, a *App) {
+func (d *Daemon) supervise(ctx context.Context, a *App, ready <-chan string) {
+	var commit, good string
+	select {
+	case commit = <-ready:
+	case <-ctx.Done():
+		return
+	}
+
 	attempts := 0
 	for ctx.Err() == nil {
-		d.setState(a.Name, AppState{Launching: true})
-		addr, err := d.start(ctx, a)
+		addr, name, err := d.start(ctx, a, commit) // build + deploy + wait for ping
 		if err == nil {
-			d.setState(a.Name, AppState{Addr: addr})
-			since := time.Now()
-			err = d.watch(ctx, a, addr)
-			if time.Since(since) >= stableAfter {
-				attempts = 0
+			old := d.state(a.Name).container
+			d.setState(a.Name, AppState{Addr: addr, Commit: commit, container: name})
+			if a.UpdateStop == AppUpdateStopZeroDownTime && old != "" && old != name {
+				if err := d.stopContainer(ctx, old); err != nil {
+					slog.Warn("stop old container failed", "app", a.Name, "container", old, "err", err)
+				}
+			}
+			wctx, cancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- d.watch(wctx, a, name, addr) }()
+
+			stable := time.After(stableAfter)
+			next := ""
+			for next == "" && err == nil {
+				select {
+				case <-stable:
+					good, attempts = commit, 0
+				case next = <-ready:
+					cancel()
+					<-done
+				case err = <-done:
+					if ctx.Err() == nil {
+						if stopErr := d.stopContainer(ctx, name); stopErr != nil {
+							slog.Error("stop failed", "app", a.Name, "container", name, "err", stopErr)
+						}
+						d.setState(a.Name, AppState{})
+					}
+				}
+			}
+			cancel()
+			if next != "" {
+				commit, attempts = next, 0
+				continue
 			}
 		}
 		if ctx.Err() != nil {
@@ -67,75 +98,39 @@ func (d *Daemon) supervise(ctx context.Context, a *App) {
 		}
 
 		attempts++
-		slog.Error("app failed", "app", a.Name, "attempt", attempts, "err", err)
-		// a hung container still counts as running, stop it explicitly
-		if _, err := d.moby.ContainerStop(ctx, a.Name, client.ContainerStopOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
-			slog.Error("stop failed", "app", a.Name, "err", err)
+		slog.Error("app failed", "app", a.Name, "commit", commit, "err", err)
+
+		var retry <-chan time.Time // nil = only a new release wakes us
+		if attempts < maxRunAttempts {
+			retry = time.After(time.Second << attempts)
+		} else if good != "" && commit != good {
+			commit, attempts = good, 0 // automatic rollback
+			continue
+		} else {
+			d.setState(a.Name, AppState{})
 		}
-		if attempts >= maxRunAttempts {
-			break
-		}
-		if sleep(ctx, time.Second<<attempts) != nil {
+		select {
+		case commit = <-ready:
+			attempts = 0
+		case <-retry:
+		case <-ctx.Done():
 			return
 		}
 	}
-	d.setState(a.Name, AppState{})
 }
 
-func (d *Daemon) start(ctx context.Context, a *App) (string, error) {
-	res, err := d.moby.ContainerInspect(ctx, a.Name, client.ContainerInspectOptions{})
-	switch {
-	case cerrdefs.IsNotFound(err):
-		if err := d.build(ctx, a); err != nil {
-			return "", err
-		}
-		if err := d.deploy(ctx, a); err != nil {
-			return "", err
-		}
-	case err != nil:
-		return "", err
-	case !res.Container.State.Running:
-		if _, err := d.moby.ContainerStart(ctx, res.Container.ID, client.ContainerStartOptions{}); err != nil {
-			return "", err
-		}
-	}
-
-	res, err = d.moby.ContainerInspect(ctx, a.Name, client.ContainerInspectOptions{})
-	if err != nil {
-		return "", err
-	}
-	ep, ok := res.Container.NetworkSettings.Networks["miniinfra"]
-	if !ok || !ep.IPAddress.IsValid() {
-		return "", errors.New("container has no address on miniinfra")
-	}
-	addr := net.JoinHostPort(ep.IPAddress.String(), strconv.Itoa(a.Port))
-
-	ctx, cancel := context.WithTimeoutCause(ctx, startTimeout,
-		fmt.Errorf("startup timed out after %s", startTimeout))
-	defer cancel()
-	for {
-		err := ping(ctx, addr)
-		if err == nil {
-			return addr, nil
-		}
-		if sleep(ctx, 500*time.Millisecond) != nil {
-			return "", fmt.Errorf("startup timed out: %w", err)
-		}
-	}
-}
-
-func (d *Daemon) watch(ctx context.Context, a *App, addr string) error {
+func (d *Daemon) watch(ctx context.Context, a *App, name, addr string) error {
 	failures := 0
 	for {
 		if err := sleep(ctx, checkEvery); err != nil {
 			return err
 		}
-		res, err := d.moby.ContainerInspect(ctx, a.Name, client.ContainerInspectOptions{})
+		res, err := d.moby.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 		switch {
 		case cerrdefs.IsNotFound(err):
 			return err
 		case err != nil: // docker skill issues aren't the apps fault
-			slog.Warn("inspect failed", "app", a.Name, "err", err)
+			slog.Warn("inspect failed", "app", a.Name, "container", name, "err", err)
 			continue
 		case !res.Container.State.Running:
 			return fmt.Errorf("exited: code %d, OOM killed: %t",
