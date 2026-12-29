@@ -9,10 +9,10 @@ import (
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "Hello World: %s", r.URL.Path)
+		fmt.Fprintf(w, "Path: %s", r.URL.Path)
 	})
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "Hello World")
+		fmt.Fprintf(w, "waowee")
 	})
 
 	crash := make(chan struct{})
