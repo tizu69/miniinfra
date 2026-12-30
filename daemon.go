@@ -9,7 +9,10 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/moby/go-archive"
 	"github.com/moby/moby/api/types/build"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -246,12 +250,36 @@ func (d *Daemon) start(ctx context.Context, a *App, commit string) (string, stri
 	return addr, name, nil
 }
 
+func (d *Daemon) persistMounts(a *App) ([]mount.Mount, error) {
+	base := filepath.Join(filepath.Dir(d.cfgPath), "miniinfra-data", a.Name)
+	var mounts []mount.Mount
+	for _, p := range a.Persist {
+		host := filepath.Join(base, filepath.FromSlash(strings.TrimPrefix(p, "/")))
+		if err := os.MkdirAll(host, 0o755); err != nil {
+			return nil, fmt.Errorf("persist dir %s: %w", host, err)
+		}
+		slog.Info("persist", "app", a.Name, "container", p, "host", host)
+		mounts = append(mounts, mount.Mount{
+			Type:        mount.TypeBind,
+			Source:      host,
+			Target:      p,
+			BindOptions: &mount.BindOptions{CreateMountpoint: true},
+		})
+	}
+	return mounts, nil
+}
+
 func (d *Daemon) deploy(ctx context.Context, a *App, commit, name string) (string, error) {
+	mounts, err := d.persistMounts(a)
+	if err != nil {
+		return "", err
+	}
 	res, err := d.moby.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name:  name,
 		Image: a.Tag(commit),
 		HostConfig: &container.HostConfig{
 			NetworkMode: "miniinfra",
+			Mounts:      mounts,
 
 			Memory:     int64(a.Run.MaxMB) * 1024 * 1024,
 			MemorySwap: int64(a.Run.MaxMB) * 1024 * 1024,

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -98,6 +100,22 @@ func (c *Config) Validate() error {
 		} else {
 			a.RuntimeState.GoodCommit = v
 		}
+		var persist []string
+		for _, p := range a.Persist {
+			if !path.IsAbs(p) {
+				errs = append(errs, fmt.Errorf("%s: persist path must be absolute: %q", a.Name, p))
+				continue
+			}
+			p = path.Clean(p)
+			if p == "/" {
+				errs = append(errs, fmt.Errorf("%s: cannot persist root path", a.Name))
+				continue
+			}
+			if !slices.Contains(persist, p) {
+				persist = append(persist, p)
+			}
+		}
+		a.Persist = persist
 	}
 	return errors.Join(errs...)
 }
