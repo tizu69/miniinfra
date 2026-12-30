@@ -24,10 +24,7 @@ import (
 
 func (a *App) resolveCommit(ctx context.Context) (string, error) {
 	if a.Git.Commit != "" {
-		if !plumbing.IsHash(a.Git.Commit) {
-			return "", fmt.Errorf("commit must be a full hash: %q", a.Git.Commit)
-		}
-		return strings.ToLower(a.Git.Commit), nil
+		return normalizeCommit("commit", a.Git.Commit)
 	}
 	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin", URLs: []string{a.Git.Remote},
@@ -116,6 +113,15 @@ func gitContext(ctx context.Context, a *App, commit string) (io.ReadCloser, erro
 	r, err := git.CloneContext(ctx, memory.NewStorage(), nil, opts)
 	if err != nil {
 		return nil, err
+	}
+	if _, err := r.CommitObject(plumbing.NewHash(commit)); err != nil {
+		// a shallow clone only has the tip but a rollback target may be an older commit
+		r, err = git.CloneContext(ctx, memory.NewStorage(), nil, &git.CloneOptions{
+			URL: a.Git.Remote, NoCheckout: true,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	c, err := r.CommitObject(plumbing.NewHash(commit))
 	if err != nil {

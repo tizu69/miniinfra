@@ -21,19 +21,37 @@ import (
 )
 
 type Daemon struct {
-	moby *client.Client
+	moby    *client.Client
+	cfgPath string
 
 	mu     sync.RWMutex
 	cfg    *Config
 	states map[string]AppState
 }
 
-func NewDaemon(moby *client.Client, cfg *Config) *Daemon {
+func NewDaemon(moby *client.Client, cfg *Config, cfgPath string) *Daemon {
 	return &Daemon{
-		moby:   moby,
-		cfg:    cfg,
-		states: map[string]AppState{},
+		moby:    moby,
+		cfg:     cfg,
+		cfgPath: cfgPath,
+		states:  map[string]AppState{},
 	}
+}
+
+func (d *Daemon) saveGoodCommit(a *App, commit string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if a.RuntimeState.GoodCommit == commit {
+		return
+	}
+	prev := a.RuntimeState.GoodCommit
+	a.RuntimeState.GoodCommit = commit
+	if err := SaveConfig(d.cfgPath, d.cfg); err != nil {
+		a.RuntimeState.GoodCommit = prev
+		slog.Error("save config failed", "app", a.Name, "commit", commit, "err", err)
+		return
+	}
+	slog.Info("saved good commit", "app", a.Name, "commit", commit)
 }
 
 func (d *Daemon) EnsureNetwork(ctx context.Context) error {
@@ -47,6 +65,13 @@ func (d *Daemon) EnsureNetwork(ctx context.Context) error {
 func (d *Daemon) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, app := range d.cfg.Apps {
+		if app.RuntimeState.Disabled {
+			slog.Info("app disabled", "app", app.Name)
+			if err := d.stop(ctx, app); err != nil {
+				slog.Warn("stop disabled app failed", "app", app.Name, "err", err)
+			}
+			continue
+		}
 		ready := make(chan string, 1)
 		wg.Go(func() { d.poll(ctx, app, ready) })
 		wg.Go(func() { d.supervise(ctx, app, ready) })

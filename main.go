@@ -27,12 +27,13 @@ func main() {
 		panic(err)
 	}
 
-	cfg, err := LoadConfig(filepath.Join(cwd, "miniinfra.toml"))
+	cfgPath := filepath.Join(cwd, "miniinfra.toml")
+	cfg, err := LoadConfig(cfgPath)
 	if err != nil {
 		panic(err)
 	}
 
-	daemon := NewDaemon(moby, cfg)
+	daemon := NewDaemon(moby, cfg, cfgPath)
 	daemonDone := make(chan struct{})
 	if err := daemon.EnsureNetwork(ctx); err != nil {
 		panic(err)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/go-git/go-git/v6/plumbing"
 )
 
 type Config struct {
@@ -21,9 +22,7 @@ func LoadConfig(path string) (*Config, error) {
 			Apps: []*App{
 				{
 					Name: "testing", Port: 80,
-
 					UpdateStop: AppUpdateStopBeforeStarting,
-
 					Git: AppGit{
 						Remote: "git@github.com:tizu69/miniinfra",
 						Dir:    "./testing",
@@ -89,8 +88,28 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("%s: invalid update-stop %q (must be one of %q, %q, %q)", a.Name, a.UpdateStop,
 				AppUpdateStopBeforeBuilding, AppUpdateStopBeforeStarting, AppUpdateStopZeroDownTime))
 		}
+		if v, err := normalizeCommit("commit", a.Git.Commit); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Name, err))
+		} else {
+			a.Git.Commit = v
+		}
+		if v, err := normalizeCommit("good-commit", a.RuntimeState.GoodCommit); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Name, err))
+		} else {
+			a.RuntimeState.GoodCommit = v
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func normalizeCommit(field, v string) (string, error) {
+	if v == "" {
+		return "", nil
+	}
+	if !plumbing.IsHash(v) {
+		return "", fmt.Errorf("%s must be a full hash: %q", field, v)
+	}
+	return strings.ToLower(v), nil
 }
 
 type App struct {
@@ -99,11 +118,12 @@ type App struct {
 
 	UpdateStop AppUpdateStop `toml:"update-stop"`
 
-	Git     AppGit            `toml:"git"`
-	Build   AppBuild          `toml:"build"`
-	Run     AppRun            `toml:"run"`
-	Env     map[string]string `toml:"env"`
-	Persist []string          `toml:"persist"` // list of paths to persist
+	Git          AppGit            `toml:"git"`
+	Build        AppBuild          `toml:"build"`
+	Run          AppRun            `toml:"run"`
+	Env          map[string]string `toml:"env"`
+	Persist      []string          `toml:"persist"` // list of paths to persist
+	RuntimeState AppRuntimeState   `toml:"runtime-state"`
 }
 
 type AppGit struct {
@@ -122,6 +142,10 @@ type AppRun struct {
 	Command  string  `toml:"cmd"`
 	MaxMB    int     `toml:"mb"`
 	MaxCores float64 `toml:"cores"`
+}
+type AppRuntimeState struct {
+	GoodCommit string `toml:"good-commit"`
+	Disabled   bool   `toml:"disabled"`
 }
 
 type AppUpdateStop string
