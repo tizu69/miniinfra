@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -15,6 +16,10 @@ import (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 
 	moby, err := client.New(client.FromEnv)
 	if err != nil {
@@ -38,6 +43,21 @@ func main() {
 	if err := daemon.EnsureNetwork(ctx); err != nil {
 		panic(err)
 	}
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				if err := daemon.Reload(ctx); err != nil {
+					slog.Error("reload failed", "err", err)
+				} else {
+					slog.Info("config reloaded")
+				}
+			}
+		}
+	}()
 
 	go func() {
 		server := &http.Server{

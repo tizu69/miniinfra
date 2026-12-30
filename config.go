@@ -51,6 +51,10 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseConfig(b)
+}
+
+func ParseConfig(b []byte) (*Config, error) {
 	var c Config
 	if err := toml.Unmarshal(b, &c); err != nil {
 		return nil, err
@@ -62,18 +66,47 @@ func LoadConfig(path string) (*Config, error) {
 }
 
 func SaveConfig(path string, c *Config) error {
+	var b strings.Builder
+	if err := toml.NewEncoder(&b).Encode(c); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, []byte(b.String()))
+}
+
+func writeFileAtomic(path string, b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "miniinfra-*.toml")
 	if err != nil {
 		return err
 	}
-	if err := toml.NewEncoder(f).Encode(c); err != nil {
+	name := f.Name()
+	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
+		_ = os.Remove(name)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+func (c *Config) withGoodCommit(name, commit string) *Config {
+	clone := *c
+	clone.Apps = slices.Clone(c.Apps)
+	for i, a := range clone.Apps {
+		if a.Name == name {
+			ac := *a
+			ac.RuntimeState.GoodCommit = commit
+			clone.Apps[i] = &ac
+			break
+		}
+	}
+	return &clone
 }
 
 func (c *Config) Validate() error {

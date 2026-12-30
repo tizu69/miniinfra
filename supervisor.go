@@ -46,7 +46,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (d *Daemon) supervise(ctx context.Context, a *App, ready <-chan string) {
+func (d *Daemon) supervise(ctx context.Context, cfg *Config, a *App, ready <-chan string) {
 	d.mu.RLock()
 	good := a.RuntimeState.GoodCommit
 	d.mu.RUnlock()
@@ -78,7 +78,7 @@ func (d *Daemon) supervise(ctx context.Context, a *App, ready <-chan string) {
 				select {
 				case <-stable:
 					good, attempts = commit, 0
-					d.saveGoodCommit(a, commit)
+					d.saveGoodCommit(cfg, a, commit)
 				case next = <-ready:
 					cancel()
 					<-done

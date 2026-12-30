@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +29,14 @@ type Daemon struct {
 	moby    *client.Client
 	cfgPath string
 
+	cfgMu     sync.RWMutex
+	cfg       *Config
+	reloadMu  sync.Mutex
+	rootCtx   context.Context
+	cancelRun context.CancelFunc
+	runDone   chan struct{}
+
 	mu     sync.RWMutex
-	cfg    *Config
 	states map[string]AppState
 }
 
@@ -42,20 +49,129 @@ func NewDaemon(moby *client.Client, cfg *Config, cfgPath string) *Daemon {
 	}
 }
 
-func (d *Daemon) saveGoodCommit(a *App, commit string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if a.RuntimeState.GoodCommit == commit {
+func (d *Daemon) config() *Config {
+	d.cfgMu.RLock()
+	defer d.cfgMu.RUnlock()
+	return d.cfg
+}
+
+func (d *Daemon) saveGoodCommit(cfg *Config, a *App, commit string) {
+	d.cfgMu.Lock()
+	defer d.cfgMu.Unlock()
+	if d.cfg != cfg || a.RuntimeState.GoodCommit == commit {
 		return
 	}
-	prev := a.RuntimeState.GoodCommit
-	a.RuntimeState.GoodCommit = commit
-	if err := SaveConfig(d.cfgPath, d.cfg); err != nil {
-		a.RuntimeState.GoodCommit = prev
+	updated := cfg.withGoodCommit(a.Name, commit)
+	if err := SaveConfig(d.cfgPath, updated); err != nil {
 		slog.Error("save config failed", "app", a.Name, "commit", commit, "err", err)
 		return
 	}
+	d.cfg = updated
 	slog.Info("saved good commit", "app", a.Name, "commit", commit)
+}
+
+// Reload reads miniinfra.toml from disk and applies it without restarting
+// the containers it manages
+func (d *Daemon) Reload(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx)
+	d.reloadMu.Lock()
+	defer d.reloadMu.Unlock()
+
+	d.cfgMu.RLock()
+	b, err := os.ReadFile(d.cfgPath)
+	d.cfgMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	cfg, err := ParseConfig(b)
+	if err != nil {
+		return err
+	}
+	d.cfgMu.Lock()
+	old := d.cfg
+	d.cfg = cfg
+	d.cfgMu.Unlock()
+	d.applyConfigLocked(ctx, old, cfg)
+	return nil
+}
+
+func (d *Daemon) SaveConfigObj(ctx context.Context, cfg *Config) error {
+	ctx = context.WithoutCancel(ctx)
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	d.reloadMu.Lock()
+	defer d.reloadMu.Unlock()
+
+	d.cfgMu.Lock()
+	old := d.cfg
+	err := SaveConfig(d.cfgPath, cfg)
+	if err == nil {
+		d.cfg = cfg
+	}
+	d.cfgMu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.applyConfigLocked(ctx, old, cfg)
+	return nil
+}
+
+func (d *Daemon) applyConfigLocked(ctx context.Context, old, cfg *Config) {
+	if d.rootCtx != nil {
+		ctx = d.rootCtx
+	}
+	if d.cancelRun != nil {
+		d.cancelRun()
+	}
+	if d.runDone != nil {
+		<-d.runDone
+	}
+	if old != nil {
+		stopCtx, stopCancel := context.WithTimeoutCause(ctx, 30*time.Second,
+			errors.New("timed out stopping obsolete containers"))
+		d.reconcile(stopCtx, old, cfg)
+		stopCancel()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	wg := d.startApps(runCtx, cfg)
+	go func() { wg.Wait(); close(done) }()
+	d.cancelRun, d.runDone = cancel, done
+}
+
+func (d *Daemon) startConfig(ctx context.Context) {
+	d.reloadMu.Lock()
+	defer d.reloadMu.Unlock()
+	d.rootCtx = ctx
+	d.applyConfigLocked(ctx, nil, d.config())
+}
+
+// reconcile stops containers that the new config no longer owns
+func (d *Daemon) reconcile(ctx context.Context, old, new *Config) {
+	keep := map[string]bool{}
+	for _, a := range new.Apps {
+		if a.RuntimeState.Disabled {
+			continue
+		}
+		for _, name := range a.containers() {
+			keep[name] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for _, a := range old.Apps {
+		for _, name := range a.containers() {
+			if keep[name] {
+				continue
+			}
+			wg.Go(func() {
+				if err := d.stopContainer(ctx, name); err != nil && !cerrdefs.IsNotFound(err) {
+					slog.Warn("stop obsolete container failed", "app", a.Name, "container", name, "err", err)
+				}
+			})
+		}
+	}
+	wg.Wait()
 }
 
 func (d *Daemon) EnsureNetwork(ctx context.Context) error {
@@ -67,32 +183,52 @@ func (d *Daemon) EnsureNetwork(ctx context.Context) error {
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
-	for _, app := range d.cfg.Apps {
-		if app.RuntimeState.Disabled {
-			slog.Info("app disabled", "app", app.Name)
-			if err := d.stop(ctx, app); err != nil {
-				slog.Warn("stop disabled app failed", "app", app.Name, "err", err)
-			}
-			continue
-		}
-		ready := make(chan string, 1)
-		wg.Go(func() { d.poll(ctx, app, ready) })
-		wg.Go(func() { d.supervise(ctx, app, ready) })
-	}
+	d.startConfig(ctx)
 	<-ctx.Done()
-	wg.Wait()
+
+	d.reloadMu.Lock()
+	cancelRun, runDone := d.cancelRun, d.runDone
+	d.reloadMu.Unlock()
+	cancelRun()
+	<-runDone
 
 	slog.Info("shutting down containers, please wait up to 30 seconds")
 	stopCtx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second,
 		errors.New("timed out waiting for containers to stop"))
 	defer cancel()
-	errs := make([]error, len(d.cfg.Apps))
-	for i, app := range d.cfg.Apps {
+	cfg := d.config()
+	errs := make([]error, len(cfg.Apps))
+	var wg sync.WaitGroup
+	for i, app := range cfg.Apps {
 		wg.Go(func() { errs[i] = d.stop(stopCtx, app) })
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+func (d *Daemon) startApps(ctx context.Context, cfg *Config) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for _, app := range cfg.Apps {
+		if app.RuntimeState.Disabled {
+			slog.Info("app disabled", "app", app.Name)
+			sctx, scancel := context.WithTimeoutCause(ctx, 30*time.Second,
+				errors.New("timed out stopping disabled app"))
+			err := d.stop(sctx, app)
+			scancel()
+			if err != nil {
+				slog.Warn("stop disabled app failed", "app", app.Name, "err", err)
+			}
+			d.setState(app.Name, AppState{})
+			continue
+		}
+		if s := d.state(app.Name); s.container != "" && !slices.Contains(app.containers(), s.container) {
+			d.setState(app.Name, AppState{})
+		}
+		ready := make(chan string, 1)
+		wg.Go(func() { d.poll(ctx, app, ready) })
+		wg.Go(func() { d.supervise(ctx, cfg, app, ready) })
+	}
+	return &wg
 }
 
 // containers lists every container name the app may own.
